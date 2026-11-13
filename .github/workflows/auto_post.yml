@@ -28,12 +28,12 @@ jobs:
           ABYSS_API_KEY: ${{ secrets.ABYSS_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
-          QUEUE_CHANNEL_ID: ${{ secrets.QUEUE_CHANNEL_ID }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
         run: python bot.py
 
-      - name: Save state
+      - name: Save last video state
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "GitHub Action"
-          git add state.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update bot state" && git push)
+          git add last_video.txt
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update last posted video ID" && git push)
