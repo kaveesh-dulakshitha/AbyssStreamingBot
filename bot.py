@@ -1,63 +1,144 @@
 import os
 import re
+import json
 import requests
 
-# GitHub Secrets වලින් තොරතුරු ලබා ගැනීම
 API_KEY = os.environ.get("ABYSS_API_KEY")
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID")
+POST_CHANNEL_ID = os.environ.get("TELEGRAM_CHANNEL_ID")
+QUEUE_CHANNEL_ID = os.environ.get("QUEUE_CHANNEL_ID")
 
-STATE_FILE = "last_video.txt"
+STATE_FILE = "state.json"
 
-def get_last_posted_id():
+def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r") as f:
-            return f.read().strip()
-    return ""
+            return json.load(f)
+    return {"last_update_id": 0, "last_posted_video_id": "", "msg_to_abyss_id": {}}
 
-def save_last_posted_id(video_id):
+def save_state(state):
+    if len(state["msg_to_abyss_id"]) > 100:
+        keys = list(state["msg_to_abyss_id"].keys())[-100:]
+        state["msg_to_abyss_id"] = {k: state["msg_to_abyss_id"][k] for k in keys}
     with open(STATE_FILE, "w") as f:
-        f.write(video_id)
+        json.dump(state, f, indent=2)
+
+def extract_drive_id(text):
+    patterns = [
+        r'/file/d/([a-zA-Z0-9_-]+)',
+        r'id=([a-zA-Z0-9_-]+)',
+        r'/d/([a-zA-Z0-9_-]+)'
+    ]
+    for p in patterns:
+        match = re.search(p, text)
+        if match:
+            return match.group(1)
+    return None
+
+def detect_language(filename):
+    fname = filename.lower()
+    if any(k in fname for k in ["sinhala", "sin", "_si", ".si", "-si"]):
+        return "Sinhala"
+    return "English"
 
 def clean_movie_name(raw_name):
-    # 1. අග ඇති .mp4, .mkv, .avi වැනි file extension ඉවත් කිරීම
     name = os.path.splitext(raw_name)[0]
-    
-    # 2. තිත් (.) සහ යටි ඉරි (_) වෙනුවට හිස්තැන් (spaces) යෙදීම
     name = name.replace(".", " ").replace("_", " ")
-    
-    # 3. වර්ෂය (1900 - 2099) සොයාගෙන එතැන් සිට අගට ඇති අනවශ්‍ය කොටස් ඉවත් කිරීම
     match = re.search(r'^(.*?)\b(19\d{2}|20\d{2})\b', name)
     if match:
-        title = match.group(1)
-        year = match.group(2)
-        
-        # නම අග තිබිය හැකි වරහන් හෝ ඉරි ඉවත් කිරීම
-        title = re.sub(r'[\(\[\-\–]+$', '', title).strip()
-        # අමතර හිස්තැන් තිබේ නම් තනි හිස්තැනක් බවට පත් කිරීම
+        title = re.sub(r'[\(\[\-\–]+$', '', match.group(1)).strip()
         title = re.sub(r'\s+', ' ', title)
-        
-        return f"{title} ({year})"
-    
-    # වර්ෂයක් හමු නොවුණහොත් පිරිසිදු කළ නම පමණක් ලබා දීම
+        return f"{title} ({match.group(2)})"
     return re.sub(r'\s+', ' ', name).strip()
 
-def main():
+def process_queue_channel(state):
+    if not QUEUE_CHANNEL_ID:
+        return
+
+    offset = state.get("last_update_id", 0)
+    tg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates?offset={offset + 1}&allowed_updates=[\"channel_post\"]"
+    res = requests.get(tg_url).json()
+
+    if not res.get("ok"):
+        print("Telegram getUpdates Error:", res)
+        return
+
+    updates = res.get("result", [])
+    headers = {"Authorization": f"Bearer {API_KEY}"}
+
+    for upd in updates:
+        state["last_update_id"] = upd["update_id"]
+        post = upd.get("channel_post")
+        if not post:
+            continue
+
+        chat_id = str(post.get("chat", {}).get("id", ""))
+        if chat_id != str(QUEUE_CHANNEL_ID):
+            continue
+
+        msg_id = str(post.get("message_id"))
+        text = post.get("text") or post.get("caption") or ""
+
+        if "drive.google.com" in text:
+            drive_id = extract_drive_id(text)
+            if drive_id:
+                abyss_url = f"https://api.abyss.to/v1/remote/drive/{drive_id}"
+                r = requests.post(abyss_url, headers=headers)
+                if r.status_code in [200, 201]:
+                    abyss_data = r.json()
+                    abyss_vid_id = abyss_data.get("id")
+                    if abyss_vid_id:
+                        state["msg_to_abyss_id"][msg_id] = abyss_vid_id
+                        print(f"Remote Upload Success! Drive ID: {drive_id} -> Abyss ID: {abyss_vid_id}")
+                        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={
+                            "chat_id": QUEUE_CHANNEL_ID,
+                            "reply_to_message_id": int(msg_id),
+                            "text": f"✅ Added to Abyss!\nAbyss ID: `{abyss_vid_id}`",
+                            "parse_mode": "Markdown"
+                        })
+                else:
+                    print(f"Abyss Remote Error ({r.status_code}): {r.text}")
+
+        elif "document" in post and "reply_to_message" in post:
+            replied_msg_id = str(post["reply_to_message"].get("message_id"))
+            abyss_vid_id = state["msg_to_abyss_id"].get(replied_msg_id)
+
+            if abyss_vid_id:
+                doc = post["document"]
+                file_name = doc.get("file_name", "subtitle.srt")
+                file_id = doc.get("file_id")
+
+                file_info = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getFile?file_id={file_id}").json()
+                if file_info.get("ok"):
+                    file_path = file_info["result"]["file_path"]
+                    sub_bytes = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}").content
+                    
+                    lang = detect_language(file_name)
+                    sub_url = f"https://api.abyss.to/v1/upload/subtitles/{abyss_vid_id}?language={lang}&filename={file_name}"
+                    sub_headers = {
+                        "Authorization": f"Bearer {API_KEY}",
+                        "Content-Type": "application/octet-stream"
+                    }
+                    
+                    sub_res = requests.put(sub_url, headers=sub_headers, data=sub_bytes)
+                    if sub_res.status_code in [200, 201]:
+                        print(f"Subtitle Uploaded: {file_name} ({lang}) -> {abyss_vid_id}")
+                        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={
+                            "chat_id": QUEUE_CHANNEL_ID,
+                            "reply_to_message_id": int(msg_id),
+                            "text": f"💬 {lang} Subtitle Added!"
+                        })
+                    else:
+                        print(f"Subtitle Upload Error ({sub_res.status_code}): {sub_res.text}")
+
+def check_and_post_ready_videos(state):
     url = f"https://api.abyss.to/v1/resources?key={API_KEY}&type=files&maxResults=5&orderBy=createdAt:desc"
     response = requests.get(url)
-    
     if response.status_code != 200:
-        print(f"API Error: {response.status_code} - {response.text}")
         return
 
-    data = response.json()
-    items = data.get("items", [])
-
-    if not items:
-        print("වීඩියෝ කිසිවක් හමු නොවීය.")
-        return
-
-    last_posted_id = get_last_posted_id()
+    items = response.json().get("items", [])
+    last_posted_id = state.get("last_posted_video_id", "")
     new_videos = []
 
     for item in items:
@@ -67,31 +148,25 @@ def main():
                 break
             new_videos.append(item)
 
-    if not new_videos:
-        print("අලුත් වීඩියෝ කිසිවක් අප්ලෝඩ් කර නොමැත.")
-        return
-
     for video in reversed(new_videos):
         vid_id = video.get("id")
-        raw_name = video.get("name", "")
-        
-        # ෆිල්ම් එකේ නම සහ වර්ෂය පමණක් පිරිසිදුව ලබා ගැනීම
-        movie_name = clean_movie_name(raw_name)
-
+        movie_name = clean_movie_name(video.get("name", ""))
         message = f"Movie Name: {movie_name}\nVideo ID: {vid_id}"
         
-        tg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-        tg_res = requests.post(tg_url, json={
-            "chat_id": CHANNEL_ID,
+        tg_res = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={
+            "chat_id": POST_CHANNEL_ID,
             "text": message
         })
 
         if tg_res.status_code == 200:
-            print(f"සාර්ථකව යවන ලදී: {movie_name} ({vid_id})")
-            save_last_posted_id(vid_id)
-        else:
-            print(f"Telegram Error: {tg_res.text}")
-            break
+            print(f"Posted: {movie_name} ({vid_id})")
+            state["last_posted_video_id"] = vid_id
+
+def main():
+    state = load_state()
+    process_queue_channel(state)
+    check_and_post_ready_videos(state)
+    save_state(state)
 
 if __name__ == "__main__":
     main()
