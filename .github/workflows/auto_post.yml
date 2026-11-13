@@ -1,0 +1,39 @@
+name: Abyss to Telegram Auto Post
+
+on:
+  schedule:
+    # සෑම මිනිත්තු 5කට වරක් ස්වයංක්‍රීයව ක්‍රියාත්මක වේ
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run Bot Script
+        env:
+          ABYSS_API_KEY: ${{ secrets.ABYSS_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: python bot.py
+
+      - name: Save last video state
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add last_video.txt
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update last posted video ID" && git push)
