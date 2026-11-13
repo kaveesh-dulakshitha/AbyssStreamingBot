@@ -14,11 +14,7 @@ QUEUE_CHANNEL_ID = os.environ.get("QUEUE_CHANNEL_ID")
 STATE_FILE = "state.json"
 
 session = requests.Session()
-retry_strategy = Retry(
-    total=3,
-    backoff_factor=2,
-    status_forcelist=[429, 500, 502, 503, 504],
-)
+retry_strategy = Retry(total=3, backoff_factor=2, status_forcelist=[429, 500, 502, 503, 504])
 adapter = HTTPAdapter(max_retries=retry_strategy)
 session.mount("https://", adapter)
 session.mount("http://", adapter)
@@ -66,10 +62,13 @@ def clean_movie_name(raw_name):
 
 def process_queue_channel(state):
     if not QUEUE_CHANNEL_ID:
+        print("QUEUE_CHANNEL_ID සෙට් කර නොමැත!")
         return
 
+    session.get(f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook", timeout=10)
+
     offset = state.get("last_update_id", 0)
-    tg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates?offset={offset + 1}&allowed_updates=[\"channel_post\"]"
+    tg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates?offset={offset + 1}"
     
     try:
         res = session.get(tg_url, timeout=15).json()
@@ -82,44 +81,56 @@ def process_queue_channel(state):
         return
 
     updates = res.get("result", [])
+    print(f"ලැබුණු මුළු Telegram updates ගණන: {len(updates)}")
+
     headers = {"Authorization": f"Bearer {API_KEY}"}
 
     for upd in updates:
         state["last_update_id"] = upd["update_id"]
-        post = upd.get("channel_post")
+        post = upd.get("channel_post") or upd.get("message")
         if not post:
             continue
 
         chat_id = str(post.get("chat", {}).get("id", ""))
-        if chat_id != str(QUEUE_CHANNEL_ID):
+        print(f"මැසේජ් එකක් ආවා Chat ID: {chat_id} (අපේ Queue ID: {QUEUE_CHANNEL_ID})")
+
+        if chat_id != str(QUEUE_CHANNEL_ID).strip():
             continue
 
         msg_id = str(post.get("message_id"))
         text = post.get("text") or post.get("caption") or ""
 
+        # 1. Google Drive ලින්ක් එකක් දාලා තියෙනවා නම්
         if "drive.google.com" in text:
             drive_id = extract_drive_id(text)
+            print(f"Drive Link හමුවුණා! Drive ID: {drive_id}")
             if drive_id:
                 abyss_url = f"https://api.abyss.to/v1/remote/drive/{drive_id}"
-                r = session.post(abyss_url, headers=headers, timeout=20)
+                abyss_headers = {
+                    "Authorization": f"Bearer {API_KEY}",
+                    "Content-Type": "application/json"
+                }
+                r = session.post(abyss_url, headers=abyss_headers, timeout=20)
+                print(f"Abyss Remote Status Code: {r.status_code}")
+                print(f"Abyss Remote Full Response: {r.text}")
+                
                 if r.status_code in [200, 201]:
                     abyss_data = r.json()
                     abyss_vid_id = abyss_data.get("id")
                     if abyss_vid_id:
                         state["msg_to_abyss_id"][msg_id] = abyss_vid_id
-                        print(f"Remote Upload Success! Drive ID: {drive_id} -> Abyss ID: {abyss_vid_id}")
                         session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={
                             "chat_id": QUEUE_CHANNEL_ID,
                             "reply_to_message_id": int(msg_id),
                             "text": f"✅ Added to Abyss!\nAbyss ID: `{abyss_vid_id}`",
                             "parse_mode": "Markdown"
                         }, timeout=15)
-                else:
-                    print(f"Abyss Remote Error ({r.status_code}): {r.text}")
 
+        # 2. Subtitle ෆයිල් එකක් Reply කරලා තියෙනවා නම්
         elif "document" in post and "reply_to_message" in post:
             replied_msg_id = str(post["reply_to_message"].get("message_id"))
             abyss_vid_id = state["msg_to_abyss_id"].get(replied_msg_id)
+            print(f"Subtitle Reply හමුවුණා! Replied Msg: {replied_msg_id}, Abyss ID: {abyss_vid_id}")
 
             if abyss_vid_id:
                 doc = post["document"]
@@ -139,15 +150,13 @@ def process_queue_channel(state):
                     }
                     
                     sub_res = session.put(sub_url, headers=sub_headers, data=sub_bytes, timeout=20)
+                    print(f"Subtitle Upload Response ({sub_res.status_code}): {sub_res.text}")
                     if sub_res.status_code in [200, 201]:
-                        print(f"Subtitle Uploaded: {file_name} ({lang}) -> {abyss_vid_id}")
                         session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={
                             "chat_id": QUEUE_CHANNEL_ID,
                             "reply_to_message_id": int(msg_id),
                             "text": f"💬 {lang} Subtitle Added!"
                         }, timeout=15)
-                    else:
-                        print(f"Subtitle Upload Error ({sub_res.status_code}): {sub_res.text}")
 
 def check_and_post_ready_videos(state):
     url = f"https://api.abyss.to/v1/resources?key={API_KEY}&type=files&maxResults=5&orderBy=createdAt:desc"
